@@ -65,23 +65,44 @@ impl Source for Comix {
 
 		for filter in filters {
 			match filter {
+				FilterValue::Text { id, value } if id == "min_chap" => {
+					if let Ok(min) = value.trim().parse::<u32>() {
+						qs.push("min_chap", Some(&min.to_string()));
+					}
+				}
 				FilterValue::Text { id, value } => {
-					let url = format!(
-						"{api_url}/tags/search?type={id}&q={}",
-						encode_uri_component(&value)
-					);
-					let response = web_view.build_request(&url)?.send()?;
-					let tags = web_view
-						.decode_json_owned::<TagSearchResponse>(&response)?
-						.result;
-					// prefer an exact name match over the first fuzzy result
-					let tag_id = tags
-						.iter()
-						.find(|t| t.label.eq_ignore_ascii_case(value.trim()))
-						.or(tags.first())
-						.map(|t| t.id)
-						.ok_or_else(|| error!("No matching {id}s"))?;
-					qs.push(&format!("{id}s[]"), Some(&tag_id.to_string()));
+					// tags share the genre params, authors/artists have their own
+					let param = if id == "tag" {
+						"genres_in[]".into()
+					} else {
+						format!("{id}s[]")
+					};
+					for name in value.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+						let url = format!(
+							"{api_url}/tags/search?type={id}&q={}",
+							encode_uri_component(name)
+						);
+						let response = web_view.build_request(&url)?.send()?;
+						let tags = web_view
+							.decode_json_owned::<TagSearchResponse>(&response)?
+							.result;
+						// prefer an exact name match over the first fuzzy result
+						let tag_id = tags
+							.iter()
+							.find(|t| t.label.eq_ignore_ascii_case(name))
+							.or(tags.first())
+							.map(|t| t.id)
+							.ok_or_else(|| error!("No matching {id} found for \"{name}\""))?;
+						qs.push(&param, Some(&tag_id.to_string()));
+					}
+				}
+				FilterValue::Range { from, to, .. } => {
+					if let Some(from) = from {
+						qs.push("year_from", Some(&(from as i32).to_string()));
+					}
+					if let Some(to) = to {
+						qs.push("year_to", Some(&(to as i32).to_string()));
+					}
 				}
 				FilterValue::Sort {
 					id,
