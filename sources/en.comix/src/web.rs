@@ -142,7 +142,8 @@ impl ComixWebView {
 					return 'JS error: ' + e;
 				}}
 			}})()"
-		))?;
+		))
+		.map_err(|e| error!("Failed to load API client: {e:?}"))?;
 		if result != "ok" {
 			bail!("Failed to load API client: {result}");
 		}
@@ -274,11 +275,18 @@ impl ComixWebView {
 }
 
 impl ComixWebView {
-	pub fn build_request(&mut self, url: &str) -> Result<Request> {
-		self.ensure_loaded()?;
-
-		let result = self.web_view.eval(&format!(
+	/// Runs the site's request interceptor on `url`, returning the axios config as json,
+	/// `missing` when the interceptor isn't installed, or `error: ...` when it throws.
+	fn sign_request(
+		&self,
+		url: &str,
+	) -> core::result::Result<String, aidoku::imports::js::JsError> {
+		self.web_view.eval(&format!(
 			"(() => {{
+			if (typeof window['{INSTALLER_REQUEST_TOKEN}'] !== 'function') {{
+				return 'missing';
+			}}
+			try {{
 			const url = new URL('{url}');
 			const result = {{}};
 
@@ -321,8 +329,32 @@ impl ComixWebView {
 			}});
 
 			return JSON.stringify(request);
+			}} catch (e) {{
+				return 'error: ' + e;
+			}}
 		}})()"
-		))?;
+		))
+	}
+
+	pub fn build_request(&mut self, url: &str) -> Result<Request> {
+		self.ensure_loaded()?;
+
+		// the webview can lose its state (e.g. a reload), so set it up again once if needed
+		let result = match self.sign_request(url) {
+			Ok(result) if result != "missing" => result,
+			_ => {
+				self.loaded_url = None;
+				self.ensure_loaded()?;
+				self.sign_request(url)
+					.map_err(|e| error!("Failed to sign request: {e:?}"))?
+			}
+		};
+		if result == "missing" {
+			bail!("Request signer missing after reloading the webview");
+		}
+		if let Some(error) = result.strip_prefix("error: ") {
+			bail!("Failed to sign request: {error}");
+		}
 
 		let axios_request: AxiosRequest = serde_json::from_str(result.as_str())?;
 
@@ -437,7 +469,8 @@ impl ComixWebView {
 						}});
 					return 'started';
 				}})()",
-			))?;
+			))
+			.map_err(|e| error!("Failed to decode response: {e:?}"))?;
 
 			let poll = format!(
 				"(() => {{
