@@ -1,12 +1,12 @@
-use crate::{helpers::create_request_get, models::ErrorResponse, settings};
+use crate::{helpers::create_request_get, settings};
 use aidoku::{
 	HashMap, Result,
 	alloc::{string::String, string::ToString, vec::Vec},
 	helpers::uri::QueryParameters,
 	imports::{
 		js::WebView,
-		net::{Request, Response},
-		std::sleep,
+		net::Response,
+		std::{current_date, sleep},
 	},
 	prelude::*,
 };
@@ -23,6 +23,32 @@ const WAF_CHALLENGE_KEY: &str = "captcha_required";
 const WAF_CHALLENGE_HTML_ERROR_MESSAGE: &str = "Response returned WAF challenge page. Please open Comix Settings and Verify Captcha to resolve this issue.";
 const WAF_CHALLENGE_ERROR_MESSAGE: &str = "Response returned WAF challenge page instead of JSON data. Please open Comix Settings and Verify Captcha to resolve this issue.";
 
+const CHAPTER_LIST_INTERVAL_SECS: i64 = 3;
+const SERVER_ERROR_CODES: &[u16] = &[502, 503, 522, 523];
+const SERVER_ERROR_RETRIES: usize = 2;
+const SERVER_ERROR_RETRY_SECS: i32 = 2;
+
+#[derive(Deserialize)]
+struct FetchResult {
+	status: u16,
+	cf: Option<String>,
+	server: Option<String>,
+	detail: Option<String>,
+	data: Option<Value>,
+}
+
+impl FetchResult {
+	fn is_waf_challenge(&self) -> bool {
+		self.status == 403
+			&& self
+				.data
+				.as_ref()
+				.and_then(|data| data.get("error"))
+				.and_then(Value::as_str)
+				== Some(WAF_CHALLENGE_KEY)
+	}
+}
+
 #[derive(Deserialize)]
 struct AxiosRequest {
 	url: String,
@@ -33,7 +59,8 @@ pub struct ComixWebView {
 	web_view: WebView,
 	// base url the web view was loaded from, reloaded when another mirror is picked
 	loaded_url: Option<String>,
-	decode_count: u32,
+	pending_count: u32,
+	next_chapter_list_at: i64,
 }
 
 impl ComixWebView {
@@ -41,7 +68,8 @@ impl ComixWebView {
 		Self {
 			web_view: WebView::new(),
 			loaded_url: None,
-			decode_count: 0,
+			pending_count: 0,
+			next_chapter_list_at: 0,
 		}
 	}
 
@@ -119,8 +147,10 @@ impl ComixWebView {
 			names
 		};
 		let names = serde_json::to_string(&names)?;
-		let result = self.web_view.eval(&format!(
-			"(() => {{
+		let result = self
+			.web_view
+			.eval(&format!(
+				"(() => {{
 				try {{
 					{module_body}
 					for (const name of {names}) {{
@@ -142,8 +172,8 @@ impl ComixWebView {
 					return 'JS error: ' + e;
 				}}
 			}})()"
-		))
-		.map_err(|e| error!("Failed to load API client: {e:?}"))?;
+			))
+			.map_err(|e| error!("Failed to load API client: {e:?}"))?;
 		if result != "ok" {
 			bail!("Failed to load API client: {result}");
 		}
@@ -336,7 +366,8 @@ impl ComixWebView {
 		))
 	}
 
-	pub fn build_request(&mut self, url: &str) -> Result<Request> {
+	/// Signs `url` with the site's request interceptor, returning the url to request.
+	fn sign_url(&mut self, url: &str) -> Result<String> {
 		self.ensure_loaded()?;
 
 		// the webview can lose its state (e.g. a reload), so set it up again once if needed
@@ -413,56 +444,122 @@ impl ComixWebView {
 
 		if let Some(params) = axios_request.params {
 			let query = build_query(&params);
-			create_request_get(&format!("{}?{query}", axios_request.url))
+			Ok(format!("{}?{query}", axios_request.url))
 		} else {
-			create_request_get(&axios_request.url)
+			Ok(axios_request.url)
 		}
 	}
 
-	pub fn decode_json_owned<T>(&mut self, response: &Response) -> Result<T>
+	/// Waits until the next chapter list request is allowed, as the site blocks clients
+	/// that page through chapter lists too quickly (e.g. during library refreshes).
+	pub fn pace_chapter_list(&mut self) {
+		let now = current_date();
+		let wait = self.next_chapter_list_at - now;
+		if wait > 0 {
+			sleep(wait as i32);
+		}
+		self.next_chapter_list_at = now.max(self.next_chapter_list_at) + CHAPTER_LIST_INTERVAL_SECS;
+	}
+
+	/// Requests `url` from inside the webview, like the site itself does, and returns the
+	/// decoded json. Requests made outside of it get answered with 502s by the site.
+	pub fn fetch_json<T>(&mut self, url: &str) -> Result<T>
 	where
 		T: DeserializeOwned,
 	{
-		self.ensure_loaded()?;
-
-		let status_code = response.status_code();
-
-		if status_code == 403
-			&& response
-				.get_header("cf-mitigated")
-				.is_some_and(|value| value == "challenge")
-		{
+		let fetched = self.fetch(url)?;
+		if fetched.status == 403 && fetched.cf.as_deref() == Some("challenge") {
 			bail!("{CF_CHALLENGE_ERROR_MESSAGE}")
-		} else if status_code >= 400 {
-			if response.status_code() == 403
-				&& serde_json::from_slice::<ErrorResponse>(&response.get_data()?)
-					.is_ok_and(|e| e.error == WAF_CHALLENGE_KEY)
-			{
-				bail!("{}", WAF_CHALLENGE_ERROR_MESSAGE)
-			} else {
-				bail!("{}", describe_error(response))
-			}
-		} else if let Some(enc) = response.get_header("x-enc") {
-			// x-enc responses are binary (application/octet-stream) and the site's
-			// response interceptor expects an ArrayBuffer and returns a Promise.
-			// webview eval can't return a promise, so store the result on window and poll it.
-			let encoded_response = serde_json::to_string(&response.get_data()?)?;
-			let enc = serde_json::to_string(&enc)?;
-			self.decode_count += 1;
-			let key = format!("__AIDOKU_DECODED_{}__", self.decode_count);
+		} else if fetched.is_waf_challenge() {
+			bail!("{WAF_CHALLENGE_ERROR_MESSAGE}")
+		} else if !(200..300).contains(&fetched.status) {
+			bail!(
+				"Response Error: {} (server: {}, {})",
+				fetched.status,
+				fetched.server.as_deref().unwrap_or("unknown"),
+				fetched.detail.as_deref().unwrap_or_default()
+			)
+		}
 
-			self.web_view.eval(&format!(
+		serde_json::from_value(fetched.data.unwrap_or_default())
+			.map_err(|e| error!("Invalid json: {}", e))
+	}
+
+	/// Whether the site still asks for its captcha, checked with a small chapter list request
+	/// as the captcha guards chapters and not the home page.
+	pub fn needs_captcha(&mut self) -> bool {
+		let url = format!("{}/manga/pvry/chapters?limit=1", settings::api_url());
+		self.fetch(&url)
+			.is_ok_and(|fetched| fetched.is_waf_challenge())
+	}
+
+	fn fetch(&mut self, url: &str) -> Result<FetchResult> {
+		let mut attempt = 0;
+		loop {
+			let signed_url = serde_json::to_string(&self.sign_url(url)?)?;
+			// x-enc responses are binary (application/octet-stream) and the site's response
+			// interceptor expects an ArrayBuffer and returns a promise
+			let result = self.eval_async(
+				&format!(
+					"fetch({signed_url}, {{
+						headers: {{
+							'Accept': 'application/json, text/plain, */*',
+							// the site raises this when it thinks requests are automated
+							'X-Rt': '0',
+						}},
+					}}).then(async (res) => {{
+						const result = {{
+							status: res.status,
+							cf: res.headers.get('cf-mitigated'),
+							server: res.headers.get('server'),
+						}};
+						const enc = res.headers.get('x-enc');
+						if (enc && res.status === 200) {{
+							const decoded = await window['{INSTALLER_RESPONSE_TOKEN}']({{
+								data: await res.arrayBuffer(),
+								status: 200,
+								headers: {{ 'x-enc': enc }},
+							}});
+							result.data = {{ result: decoded && decoded.data }};
+							return result;
+						}}
+						const text = await res.text();
+						try {{
+							result.data = JSON.parse(text);
+						}} catch (e) {{
+							const title = /<title>([^<]*)/i.exec(text);
+							result.detail = (title ? title[1] : text.slice(0, 100)).trim();
+						}}
+						return result;
+					}}).catch((e) => ({{ status: 0, detail: 'error: ' + e }}))
+					.then((result) => JSON.stringify(result))"
+				),
+				&format!("request {url}"),
+			)?;
+			let fetched: FetchResult = serde_json::from_str(&result)?;
+
+			if SERVER_ERROR_CODES.contains(&fetched.status) && attempt < SERVER_ERROR_RETRIES {
+				attempt += 1;
+				sleep(SERVER_ERROR_RETRY_SECS);
+				continue;
+			}
+			return Ok(fetched);
+		}
+	}
+
+	/// Evaluates `promise` (a js expression resolving to a string) and waits for its result.
+	/// webview eval can't return a promise, so the result is stored on window and polled.
+	fn eval_async(&mut self, promise: &str, what: &str) -> Result<String> {
+		self.pending_count += 1;
+		let key = format!("__AIDOKU_PENDING_{}__", self.pending_count);
+
+		self.web_view
+			.eval(&format!(
 				"(() => {{
 					Promise.resolve()
-						.then(() => window['{INSTALLER_RESPONSE_TOKEN}']({{
-							data: new Uint8Array({encoded_response}).buffer,
-							status: 200,
-							headers: {{
-								'x-enc': {enc},
-							}},
-						}}))
-						.then((decoded) => {{
-							window['{key}'] = JSON.stringify({{ result: decoded && decoded.data }});
+						.then(() => {promise})
+						.then((value) => {{
+							window['{key}'] = String(value);
 						}})
 						.catch((e) => {{
 							window['{key}'] = 'error: ' + e;
@@ -470,41 +567,31 @@ impl ComixWebView {
 					return 'started';
 				}})()",
 			))
-			.map_err(|e| error!("Failed to decode response: {e:?}"))?;
+			.map_err(|e| error!("Failed to {what}: {e:?}"))?;
 
-			let poll = format!(
-				"(() => {{
-					const value = window['{key}'];
-					if (typeof value !== 'string') return 'pending';
-					delete window['{key}'];
-					return value;
-				}})()"
-			);
-			let mut result = String::from("pending");
-			for attempt in 0..230 {
-				result = self.web_view.eval(&poll)?;
-				if result != "pending" {
-					break;
-				}
+		let poll = format!(
+			"(() => {{
+				const value = window['{key}'];
+				if (typeof value !== 'string') return 'pending';
+				delete window['{key}'];
+				return value;
+			}})()"
+		);
+		for attempt in 0..230 {
+			let result = self.web_view.eval(&poll)?;
+			if result == "pending" {
 				// poll quickly at first, then once per second (up to ~30s)
 				if attempt >= 200 {
 					sleep(1);
 				}
+				continue;
 			}
-
-			if result == "pending" {
-				bail!("Timed out decoding response");
-			} else if result.starts_with("error:") {
-				bail!("{result}");
-			} else if result.is_empty() {
-				bail!("Failed to fetch result")
+			if let Some(error) = result.strip_prefix("error: ") {
+				bail!("Failed to {what}: {error}");
 			}
-
-			serde_json::from_str(&result).map_err(|e| error!("Invalid json: {}", e))
-		} else {
-			let json_str = response.get_string()?;
-			serde_json::from_str(&json_str).map_err(|e| error!("Invalid json: {}", e))
+			return Ok(result);
 		}
+		bail!("Timed out waiting to {what}")
 	}
 }
 
