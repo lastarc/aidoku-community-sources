@@ -123,10 +123,8 @@ pub fn chapter_number(
 		let url = format!(
 			"{api_url}/manga/{manga_key}/chapters?limit=100&page={page}&order[number]=desc"
 		);
-		let response = web_view.build_request(&url)?.send()?;
-		let result = web_view
-			.decode_json_owned::<ChapterDetailsResponse>(&response)?
-			.result;
+		web_view.pace_chapter_list();
+		let result = web_view.fetch_json::<ChapterDetailsResponse>(&url)?.result;
 		if let Some(found) = result
 			.items
 			.iter()
@@ -147,17 +145,11 @@ pub fn fetch_pages(
 	api_url: &str,
 	id: &str,
 ) -> Result<Option<Vec<Page>>> {
-	let response = web_view
-		.build_request(&format!("{api_url}/chapters/{id}"))?
-		.send()?;
 	// only a missing or empty chapter counts as broken; challenges, rate limits and
 	// decoding errors hit every version alike, so report them instead
-	if response.status_code() == 404 {
-		return Ok(None);
-	}
 	let Some(result) = web_view
-		.decode_json_owned::<ChapterResponse>(&response)?
-		.result
+		.fetch_json_or_404::<ChapterResponse>(&format!("{api_url}/chapters/{id}"))?
+		.and_then(|json| json.result)
 	else {
 		return Ok(None);
 	};
