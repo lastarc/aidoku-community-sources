@@ -2,7 +2,7 @@
 	"info": {
 		"id": "en.comix",
 		"name": "Comix",
-		"version": 38,
+		"version": 37,
 		"urls": ["https://comix.ws", "https://comix.li", "https://comix.st"],
 		"contentRating": 1,
 		"languages": ["en"],
